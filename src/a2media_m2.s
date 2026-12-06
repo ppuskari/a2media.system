@@ -1,6 +1,6 @@
 ; A2MEDIA.SYSTEM M2 EXPERIMENTAL - Apple IIe 128K + Apple IIgs ProDOS 8.
 ; Independent 6502 Apple-side controller, no audio DSP or DOC registers.
-; Physical ROMless slot3 $C0B0-$C0BF, M1 version1 + negotiated M2 opcodes.
+; Relocatable ROMless DEVSEL mailbox, M1 v1 + negotiated M2 opcodes.
 ; IMPORTANT: Requires paired M2 FPGA and BL616 Stage2; cannot browse FAT
 ; using J2R11 golden firmware. M1-only hardware falls back to basic controls.
 ;
@@ -113,10 +113,8 @@ Start:
     sta PollTickHi
     sta SavedCmd
     sta SavedResult
-    sta C3INT
-    jsr C3ROM
-    lda #$92             ; Apple 80-column firmware Ctrl-R
-    jsr COUT
+    sta DisplayMode      ; 0=native 80, 1=Videx, 2=compact 40
+    jsr ConfigureHost
     jsr Probe
     lda Online
     beq FirstScreen
@@ -236,22 +234,165 @@ DirectCommand:
     jsr SendCommand
     jmp CommandChanged
 
+; Choose display and exactly one mailbox slot. MACHID bits 7-6
+; distinguish ][/][+ from IIe-class machines. IIgs reports IIe.
+; No speculative writes or scans of other peripheral registers.
+ConfigureHost:
+    lda $BF98
+    and #$80
+    beq @oldApple
+    lda #3
+    sta MailboxSlot
+    sta C3INT
+    jsr C3ROM
+    lda #$92
+    jsr COUT
+    jmp @chooseSlot
+@oldApple:
+    lda #1
+    sta MailboxSlot
+    SAY HostDisplayPrompt
+    jsr CR
+@displayKey:
+    jsr StartupKey
+    and #$df
+    cmp #'V'
+    beq @videx
+    ; '4' or Return selects native 40 columns.
+    cmp #$0d
+    beq @compact
+    cmp #$14
+    bne @displayKey
+@compact:
+    lda #2
+    sta DisplayMode
+    jsr $FE93           ; SETVID: native monitor output
+    jsr $FE89           ; SETKBD: native keyboard
+    bit $C058           ; AN0 off: native Apple video
+    jmp @chooseSlot
+@videx:
+    lda #1
+    sta DisplayMode
+    ; Explicit user selection only. No IIe C3 softswitch writes.
+    bit $CFFF
+    lda #$8C
+    jsr C3ROM
+@chooseSlot:
+    SAY SlotPrompt
+    lda MailboxSlot
+    ora #$b0
+    jsr COUT
+    SAY SlotPromptEnd
+    jsr CR
+@slotKey:
+    jsr StartupKey
+    cmp #$0d
+    beq @patch
+    cmp #'1'
+    bcc @slotKey
+    cmp #'8'
+    bcs @slotKey
+    and #$0f
+    sta MailboxSlot
+@patch:
+    lda MailboxSlot
+    asl a
+    asl a
+    asl a
+    asl a
+    ora #$80
+    sta MailboxBase
+    ; Relocate the low byte of each absolute bus operand. Routines
+    ; preserve X/Y and original LDA/STA flags; code lives in main RAM.
+    ldx #0
+@operand:
+    lda MailboxOperands,x
+    sta PTR
+    inx
+    lda MailboxOperands,x
+    sta PTR+1
+    inx
+    ldy #0
+    lda (PTR),y
+    and #$0f
+    ora MailboxBase
+    sta (PTR),y
+    cpx #(MailboxOperandsEnd-MailboxOperands)
+    bcc @operand
+    rts
+
+StartupKey:
+    lda KEY
+    bpl StartupKey
+    and #$7f
+    pha
+    lda KEYCLR
+    pla
+    rts
+
+MBReadM:
+    lda MB_M
+    rts
+MBReadB:
+    lda MB_B
+    rts
+MBReadVER:
+    lda MB_VER
+    rts
+MBReadMARK:
+    lda MB_MARK
+    rts
+MBReadFLAG:
+    lda MB_FLAG
+    rts
+MBReadSEQ:
+    lda MB_SEQ
+    rts
+MBWriteCMD:
+    sta MB_CMD
+    rts
+MBReadACK:
+    lda MB_ACK
+    rts
+MBReadRC:
+    lda MB_RC
+    rts
+MBWriteDATA:
+    sta MB_DATA
+    rts
+MBReadDATA:
+    lda MB_DATA
+    rts
+MailboxOperands:
+    .word MBReadM+1
+    .word MBReadB+1
+    .word MBReadVER+1
+    .word MBReadMARK+1
+    .word MBReadFLAG+1
+    .word MBReadSEQ+1
+    .word MBWriteCMD+1
+    .word MBReadACK+1
+    .word MBReadRC+1
+    .word MBWriteDATA+1
+    .word MBReadDATA+1
+MailboxOperandsEnd:
+
 Probe:
     lda #0
     sta Online
-    lda MB_M
+    jsr MBReadM
     cmp #'M'
     bne @done
-    lda MB_B
+    jsr MBReadB
     cmp #'B'
     bne @done
-    lda MB_VER
+    jsr MBReadVER
     cmp #1
     bne @done
-    lda MB_MARK
+    jsr MBReadMARK
     cmp #$a5
     bne @done
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #1
     beq @done
     lda #1
@@ -286,7 +427,7 @@ SendCommand:
     ldy #$ff
     ldx #$ff
 @idleWait:
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #$05
     cmp #$01
     beq @idle
@@ -304,10 +445,10 @@ SendCommand:
     ; C0B4 may be followed by C0BA before the 54MHz FPGA domain accepts
     ; the write. Reading C0BA immediately after the write can return the
     ; OLD sequence; the OLD ACK then appears to acknowledge the new call.
-    lda MB_SEQ
+    jsr MBReadSEQ
     sta PreviousSeq
     lda LastCmd
-    sta MB_CMD
+    jsr MBWriteCMD
     ; The command must cause a NEW sequence, then a matching ACK. Do not
     ; confuse stale ACKs with this command, even at 2.8MHz on a ROM 3 IIgs.
     lda #$08
@@ -315,16 +456,16 @@ SendCommand:
     ldy #$ff
     ldx #$ff
 @wait:
-    lda MB_SEQ
+    jsr MBReadSEQ
     cmp PreviousSeq
     beq @againWait
     sta Expected
-    lda MB_ACK
+    jsr MBReadACK
     cmp Expected
     bne @againWait
     ; ACK and PENDING are updated together in the FPGA. Verify idle
     ; before returning so subsequent ARM/DIR_NEXT commands are safe.
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #$05
     cmp #$01
     beq @acked
@@ -339,7 +480,7 @@ SendCommand:
     sta LastResult
     rts
 @acked:
-    lda MB_RC
+    jsr MBReadRC
     sta LastResult
     cmp #$ea              ; M2 catalog is still being built
     bne @done
@@ -371,7 +512,7 @@ SendWithPath:
     ldy #0
 @push:
     lda (TMPPTR),y
-    sta MB_DATA
+    jsr MBWriteDATA
     beq @after
     iny
     cpy #127
@@ -464,16 +605,16 @@ FetchPage:
 ; Decode one M2 record into Names[index] (64 bytes) and Kinds[index].
 ; Carry set on missing/invalid reply, no unsafe write beyond 64-byte slot.
 ReadEntry:
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #$80
     beq @bad
-    lda MB_DATA
+    jsr MBReadDATA
     sta FrameLen
     cmp #2
     bcc @bad
     cmp #65
     bcs @bad
-    lda MB_DATA
+    jsr MBReadDATA
     ldx TempIndex
     sta Kinds,x
     jsr EntryPointer
@@ -485,7 +626,7 @@ ReadEntry:
 @read:
     cpy FrameLen
     beq @finish
-    lda MB_DATA
+    jsr MBReadDATA
     sta (PTR),y
     iny
     jmp @read
@@ -579,15 +720,30 @@ ReloadFolder:
 ; change affects the folder header plus those rows, and transport commands
 ; affect only their footer fields. Never issue Ctrl-L again after startup.
 PageChanged:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    jmp CompactChanged
+:
     jsr DrawDirectory
     jsr DrawCommandResult
     jmp MainLoop
 FolderChanged:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    jmp CompactChanged
+:
     jsr DrawFolderHeader
     jsr DrawDirectory
     jsr DrawCommandResult
     jmp MainLoop
 CommandChanged:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    jmp CompactChanged
+:
     jsr DrawCommandResult
     jsr PollStatusAndTitle
     jsr DrawDirtyFields
@@ -623,9 +779,9 @@ ReopenAtPage:
     lda LastResult
     bne @error
     lda SeekLo
-    sta MB_DATA
+    jsr MBWriteDATA
     lda SeekHi
-    sta MB_DATA
+    jsr MBWriteDATA
     lda #DIR_SEEK
     jsr SendCommand
     lda LastResult
@@ -785,10 +941,10 @@ QuerySource:
     jsr SendCommand
     lda LastResult
     bne @done
-    lda MB_DATA  ; record length=1
+    jsr MBReadDATA  ; record length=1
     cmp #1
     bne @done
-    lda MB_DATA
+    jsr MBReadDATA
     sta SourceUSB
 @done:
     rts
@@ -816,17 +972,17 @@ PollStatusAndTitle:
     beq :+
     jmp @title
 :
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #$80
     bne :+
     jmp @title
 :
-    lda MB_DATA               ; status payload [5,state,lastLO,lastHI,totalLO,totalHI]
+    jsr MBReadDATA               ; status payload [5,state,lastLO,lastHI,totalLO,totalHI]
     cmp #5
     beq :+
     jmp @title
 :
-    lda MB_DATA
+    jsr MBReadDATA
     cmp PlayerState
     beq :+
     sta PlayerState
@@ -834,7 +990,7 @@ PollStatusAndTitle:
     ora #2
     sta ScreenDirty
 :
-    lda MB_DATA
+    jsr MBReadDATA
     cmp LastJukeLo
     beq :+
     sta LastJukeLo
@@ -842,7 +998,7 @@ PollStatusAndTitle:
     ora #4
     sta ScreenDirty
 :
-    lda MB_DATA
+    jsr MBReadDATA
     cmp LastJukeHi
     beq :+
     sta LastJukeHi
@@ -850,7 +1006,7 @@ PollStatusAndTitle:
     ora #4
     sta ScreenDirty
 :
-    lda MB_DATA
+    jsr MBReadDATA
     cmp TotalLo
     beq :+
     sta TotalLo
@@ -858,7 +1014,7 @@ PollStatusAndTitle:
     ora #4
     sta ScreenDirty
 :
-    lda MB_DATA
+    jsr MBReadDATA
     cmp TotalHi
     beq :+
     sta TotalHi
@@ -873,12 +1029,12 @@ PollStatusAndTitle:
     beq :+
     jmp @restore
 :
-    lda MB_FLAG
+    jsr MBReadFLAG
     and #$80
     bne :+
     jmp @restore
 :
-    lda MB_DATA               ; length=1+name bytes
+    jsr MBReadDATA               ; length=1+name bytes
     cmp #1
     bcs :+
     jmp @restore
@@ -890,7 +1046,7 @@ PollStatusAndTitle:
     sec
     sbc #1
     sta FrameLen              ; 0..63 bytes
-    lda MB_DATA               ; active bit
+    jsr MBReadDATA               ; active bit
     cmp NowActive
     beq :+
     sta NowActive
@@ -902,7 +1058,7 @@ PollStatusAndTitle:
 @readName:
     cpy FrameLen
     beq @endName
-    lda MB_DATA
+    jsr MBReadDATA
     sta WorkName,y
     iny
     bne @readName
@@ -935,6 +1091,11 @@ PollStatusAndTitle:
 ; firmware cursor using home, LF and forward-space without clearing the
 ; screen or switching AUX RAM banks.
 Draw:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    jmp DrawCompact
+:
     lda #$8c              ; Ctrl-L: the ONLY full-screen clear
     jsr COUT
     LOCATE 0,0
@@ -955,6 +1116,11 @@ Draw:
     SAY HelpLine3
     LOCATE 0,21
     SAY MsgStatus
+    SAY LinkSlot
+    lda MailboxSlot
+    ora #$b0
+    jsr COUT
+    SAY LinkSpace
     lda Online
     bne @online
     SAY OfflineText
@@ -1135,6 +1301,11 @@ DrawDirectory:
 ; Arrow keys change precisely two characters in video RAM: erase the old
 ; '>' marker and paint the new one. The actual filename rows are untouched.
 DrawSelection:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    jmp DrawCompact
+:
     lda OldSelected
     clc
     adc #5
@@ -1254,6 +1425,17 @@ PrintDecimalDigit:
 ; Bitmask: 1=filename, 2=player state, 4=jukebox position/count.
 ; Unlike a whole-screen refresh, each change touches just its own field.
 DrawDirtyFields:
+    lda DisplayMode
+    cmp #2
+    bne :+
+    lda ScreenDirty
+    beq @compactDone
+    jsr DrawCompact
+@compactDone:
+    lda #0
+    sta ScreenDirty
+    rts
+:
     lda ScreenDirty
     and #1
     beq @state
@@ -1271,6 +1453,129 @@ DrawDirtyFields:
 @done:
     lda #0
     sta ScreenDirty
+    rts
+
+; 40-column fallback uses monitor HOME and bounded lines. The proven
+; 80-column path remains incremental, with the Videx-compatible controls.
+CompactChanged:
+    jsr PollStatusAndTitle
+    lda #0
+    sta ScreenDirty
+    jsr DrawCompact
+    jmp MainLoop
+
+DrawCompact:
+    jsr $FC58
+    SAY CompactTitle
+    lda MailboxSlot
+    ora #$b0
+    jsr COUT
+    jsr CR
+    SAY FolderLabel
+    lda #<CurrentPath
+    sta PTR
+    lda #>CurrentPath
+    sta PTR+1
+    lda #28
+    jsr PrintCompact
+    jsr CR
+    lda Online
+    beq @offline
+    lda M2Ready
+    beq @missing
+    SAY M2Online
+    jmp @status
+@offline:
+    SAY CompactOffline
+    jmp @status
+@missing:
+    SAY CompactMissing
+@status:
+    jsr CR
+    SAY NowText
+    lda NowActive
+    beq @none
+    lda #<NowName
+    sta PTR
+    lda #>NowName
+    sta PTR+1
+    lda #25
+    jsr PrintCompact
+    jmp @rows
+@none:
+    SAY NoNowPlaying
+@rows:
+    jsr CR
+    lda #0
+    sta TextIndex
+@row:
+    lda TextIndex
+    cmp PageCount
+    bcs @blank
+    cmp Selected
+    bne @unmarked
+    SAY Marked
+    jmp @kind
+@unmarked:
+    SAY Unmarked
+@kind:
+    ldx TextIndex
+    lda Kinds,x
+    beq @mod
+    SAY DirMark
+    jmp @name
+@mod:
+    SAY FileMark
+@name:
+    lda TextIndex
+    sta TempIndex
+    jsr EntryPointer
+    lda #30
+    jsr PrintCompact
+@blank:
+    jsr CR
+    inc TextIndex
+    lda TextIndex
+    cmp #PAGE_SIZE
+    bcc @row
+    SAY CompactHelp1
+    jsr CR
+    SAY CompactHelp2
+    jsr CR
+    SAY CompactHelp3
+    jsr CR
+    SAY CmdLabel
+    lda LastCmd
+    jsr PrintHex
+    SAY ResultText
+    lda LastResult
+    jsr PrintHex
+    rts
+
+; A=maximum number of characters. Uppercase on original Apple display.
+PrintCompact:
+    sta DisplayRemain
+@loop:
+    lda DisplayRemain
+    beq @done
+    ldy #0
+    lda (PTR),y
+    beq @done
+    cmp #'a'
+    bcc @emit
+    cmp #'z'+1
+    bcs @emit
+    and #$df
+@emit:
+    ora #$80
+    jsr COUT
+    inc PTR
+    bne :+
+    inc PTR+1
+:
+    dec DisplayRemain
+    jmp @loop
+@done:
     rts
 
 PrintZ:
@@ -1312,8 +1617,16 @@ ExitProgram:
     lda #DIR_CLOSE
     jsr SendCommand
 @finish:
+    lda DisplayMode
+    beq @native80
+    jsr $FE93
+    jsr $FE89
+    bit $C058
+    jmp @restoreZp
+@native80:
     lda #$95
     jsr COUT
+@restoreZp:
     lda Old06
     sta PTR
     lda Old07
@@ -1333,7 +1646,7 @@ QuitParams:
 
 .segment "RODATA"
 Title:       .asciiz "A2MEDIA / a2fpga M2 MEDIA BROWSER                             ProDOS 8"
-SubTitle:    .asciiz "IIe / IIgs  |  80-column FAT file picker  |  44.1 kHz MCU HDMI audio"
+SubTitle:    .asciiz "II+ / IIe / IIgs | FAT file picker | MCU HDMI audio"
 Rule:        .asciiz "-------------------------------------------------------------------------------"
 FolderLabel: .asciiz "FOLDER: /"
 SourceLabel: .asciiz "      SOURCE: "
@@ -1352,7 +1665,18 @@ HelpLine1:   .asciiz "UP/DOWN or U/D: select   RETURN: enter directory / play se
 HelpLine2:   .asciiz "J: JUKEBOX START AT FILE   F: prev page  G: next page  B: parent"
 HelpLine3:   .asciiz "S: stop  R: resume  N/P: next/prev track  I: status  L: reload  Q: quit"
 MsgStatus:   .asciiz "LINK: "
-OfflineText: .asciiz "OFFLINE (slot-3 $C0B0 not found)"
+OfflineText: .asciiz "OFFLINE (selected mailbox not found)"
+LinkSlot:    .asciiz "SLOT "
+LinkSpace:   .asciiz "  "
+HostDisplayPrompt: .asciiz "V=VIDEX 80 COL / 4=40 COL"
+SlotPrompt:  .asciiz "MAILBOX SLOT 1-7, RETURN="
+SlotPromptEnd: .asciiz ""
+CompactTitle: .asciiz "A2MEDIA M2 - MAILBOX SLOT "
+CompactOffline: .asciiz "MAILBOX NOT FOUND"
+CompactMissing: .asciiz "M2 NOT READY"
+CompactHelp1: .asciiz "U/D SELECT  RETURN PLAY/ENTER  J JUKE"
+CompactHelp2: .asciiz "F/G PAGE  B PARENT  L RELOAD  Q QUIT"
+CompactHelp3: .asciiz "S STOP  R RESUME  N/P TRACK  I STATUS"
 NeedM2:      .asciiz "M1 only; M2 required for directory reading"
 M2Online:    .asciiz "M2 READY"
 NowText:     .asciiz "NOW PLAYING: "
@@ -1408,6 +1732,9 @@ FrameLen:       .res 1
 FrameIndex:     .res 1
 EntryKind:      .res 1
 UnusedSlot:     .res 1
+DisplayMode:    .res 1
+MailboxSlot:    .res 1
+MailboxBase:    .res 1
 MBResultSaved:  .res 1
 PollTickLo:     .res 1
 PollTickHi:     .res 1
