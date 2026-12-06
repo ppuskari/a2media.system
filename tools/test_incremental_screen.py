@@ -83,10 +83,10 @@ assert "lda #$eb" in command  # distinct whole-catalog timeout
 # into immediate $E5.
 assert "PreviousSeq:" in src
 assert "sta PreviousSeq" in command
-assert command.index("sta PreviousSeq") < command.index("sta MB_CMD")
+assert command.index("sta PreviousSeq") < command.index("jsr MBWriteCMD")
 assert "cmp PreviousSeq" in command
-assert "lda MB_ACK" in command and "cmp Expected" in command
-assert "lda MB_FLAG" in command and "and #$05" in command
+assert "jsr MBReadACK" in command and "cmp Expected" in command
+assert "jsr MBReadFLAG" in command and "and #$05" in command
 idle = command.split("@idleWait:", 1)[1].split("@idle:", 1)[0]
 assert "cmp #$01" in idle and "dec TimeoutHigh" in idle
 assert "lda #$e5" in idle
@@ -98,7 +98,7 @@ assert "@busy:" not in command  # cannot fail busy on just one flag read
 seek = region("ReopenAtPage", "BuildSelectedPath")
 assert "lda #DIR_SEEK" in seek
 assert "lda #ARM" in seek
-assert "sta MB_DATA" in seek
+assert "jsr MBWriteDATA" in seek
 assert "jsr FetchPage" in seek
 assert "lda #DIR_OPEN" not in seek
 assert "lda #DIR_NEXT" not in seek
@@ -108,5 +108,12 @@ assert 'PlayingPadded:.asciiz "PLAYING       "' in src
 assert 'Stopped:     .asciiz "IDLE / STOPPED"' in src
 assert len("PLAYING       ") == len("IDLE / STOPPED") == 14
 
+# Relocation must preserve the original bus instructions and their flags.
+assert "MailboxOperandsEnd:" in src and "ora MailboxBase" in src
+assert "    lda $BF98" in src
+assert "MBReadM:\n    lda MB_M\n    rts" in src
+assert "MBWriteCMD:\n    sta MB_CMD\n    rts" in src
+assert "MBWriteDATA:\n    sta MB_DATA\n    rts" in src
+assert "DrawCompact:" in src
 print("PASS incremental M2 UI: one startup clear, selection markers only, "
       "directory rectangle and independent status fields")
